@@ -31,6 +31,28 @@ yarn-error.log
 /AGENTS.md
 /CLAUDE.md
 /.claude
+/.cursor
+/.windsurf
+/.aider*
 /.mcp.json
 /boost.json
 /.github/skills
+
+# Database dumps
+*.sql
+*.dump
+dump.rdb
+
+# Editor backups / swap files
+*.bak
+*.orig
+*.swp
+*~
+
+# Cloud / shell credentials
+/.aws
+/.gcloud
+.netrc
+
+# Test coverage
+/coverage
