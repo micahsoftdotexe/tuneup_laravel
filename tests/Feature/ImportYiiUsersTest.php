@@ -108,7 +108,7 @@ function seedYiiUser(string $username, string $rawPassword, string $role, int $s
 it('syncs roles and permissions from the Yii DB, flattening inheritance', function (): void {
     seedYiiRbac();
 
-    Artisan::call('tuneup:import-users');
+    Artisan::call('tuneup:import', ['--users-only' => true]);
 
     expect(Role::count())->toBe(3)
         ->and(Permission::count())->toBe(4);
@@ -130,7 +130,7 @@ it('imports users with synthesized emails and copies bcrypt hashes verbatim', fu
     seedYiiRbac();
     seedYiiUser('admin', 'admin', 'admin');
 
-    Artisan::call('tuneup:import-users');
+    Artisan::call('tuneup:import', ['--users-only' => true]);
 
     $user = User::where('username', 'admin')->first();
 
@@ -147,7 +147,7 @@ it('assigns roles from auth_assignment', function (): void {
     seedYiiUser('demo', 'demo', 'employee');
     seedYiiUser('admin', 'admin', 'admin');
 
-    Artisan::call('tuneup:import-users');
+    Artisan::call('tuneup:import', ['--users-only' => true]);
 
     $demo = User::firstWhere('username', 'demo');
     $admin = User::firstWhere('username', 'admin');
@@ -162,7 +162,7 @@ it('assigns roles from auth_assignment', function (): void {
 it('warns on rule-tied permissions', function (): void {
     seedYiiRbac();
 
-    $exit = Artisan::call('tuneup:import-users');
+    $exit = Artisan::call('tuneup:import', ['--users-only' => true]);
     $output = Artisan::output();
 
     expect($exit)->toBe(0)
@@ -174,10 +174,11 @@ it('is idempotent when re-run against the same Yii data', function (): void {
     seedYiiRbac();
     seedYiiUser('admin', 'admin', 'admin');
 
-    Artisan::call('tuneup:import-users');
-    Artisan::call('tuneup:import-users');
+    Artisan::call('tuneup:import', ['--users-only' => true]);
+    Artisan::call('tuneup:import', ['--users-only' => true]);
 
     expect(User::where('username', 'admin')->count())->toBe(1)
+        ->and(DB::table('yii_imports')->where('entity', 'user')->count())->toBe(1)
         ->and(Role::count())->toBe(3)
         ->and(Permission::count())->toBe(4)
         ->and(DB::table('model_has_roles')->count())->toBe(1);
@@ -187,7 +188,7 @@ it('respects --dry-run by rolling back all writes', function (): void {
     seedYiiRbac();
     seedYiiUser('admin', 'admin', 'admin');
 
-    Artisan::call('tuneup:import-users', ['--dry-run' => true]);
+    Artisan::call('tuneup:import', ['--users-only' => true, '--dry-run' => true]);
 
     expect(User::count())->toBe(0)
         ->and(Role::count())->toBe(0)
@@ -198,7 +199,7 @@ it('allows an imported user to log in via Fortify', function (): void {
     seedYiiRbac();
     seedYiiUser('admin', 'admin', 'admin');
 
-    Artisan::call('tuneup:import-users');
+    Artisan::call('tuneup:import', ['--users-only' => true]);
 
     $response = $this->post('/login', [
         'email' => 'admin@tuneup.local',

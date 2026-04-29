@@ -2,7 +2,10 @@
 
 namespace App\Console\Commands;
 
+use App\Enums\OrderStage;
 use App\Models\User;
+use App\Support\YiiImportMap;
+use Carbon\Carbon;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
@@ -15,21 +18,31 @@ use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 use Throwable;
 
-#[Signature('tuneup:import-users
+#[Signature('tuneup:import
     {--dry-run : Preview changes without writing}
     {--email-domain=tuneup.local : Domain used to synthesize emails from Yii usernames}
+    {--users-only : Import only users + RBAC, skip shop data}
+    {--shop-only : Import only shop data, skip users + RBAC}
 ')]
-#[Description('Import users, roles, and permissions from the legacy Yii (DbManager RBAC) database.')]
+#[Description('Import users, RBAC, and shop data from the legacy Yii database.')]
 class ImportYiiUsers extends Command
 {
     private const YII_ITEM_TYPE_ROLE = 1;
 
     private const YII_ITEM_TYPE_PERMISSION = 2;
 
-    public function handle(PermissionRegistrar $registrar): int
+    public function handle(PermissionRegistrar $registrar, YiiImportMap $map): int
     {
         $dryRun = (bool) $this->option('dry-run');
         $domain = (string) $this->option('email-domain');
+        $usersOnly = (bool) $this->option('users-only');
+        $shopOnly = (bool) $this->option('shop-only');
+
+        if ($usersOnly && $shopOnly) {
+            $this->error('--users-only and --shop-only are mutually exclusive.');
+
+            return self::FAILURE;
+        }
 
         $yii = DB::connection('yii_source');
 
@@ -41,8 +54,16 @@ class ImportYiiUsers extends Command
             return self::FAILURE;
         }
 
+        $required = [];
+        if (! $shopOnly) {
+            $required = array_merge($required, ['user', 'auth_item', 'auth_item_child', 'auth_assignment']);
+        }
+        if (! $usersOnly) {
+            $required = array_merge($required, ['customer', 'automobile', 'owns', 'order', 'note', 'labor', 'part', 'quantity_type']);
+        }
+
         $missing = array_filter(
-            ['user', 'auth_item', 'auth_item_child', 'auth_assignment'],
+            $required,
             fn (string $table): bool => ! $yii->getSchemaBuilder()->hasTable($table),
         );
 
@@ -61,16 +82,45 @@ class ImportYiiUsers extends Command
             'permissions_synced' => 0,
             'users_imported' => 0,
             'users_updated' => 0,
+            'quantity_types_imported' => 0,
+            'quantity_types_updated' => 0,
+            'customers_imported' => 0,
+            'customers_updated' => 0,
+            'automobiles_imported' => 0,
+            'automobiles_updated' => 0,
+            'ownership_pairs' => 0,
+            'orders_imported' => 0,
+            'orders_updated' => 0,
+            'parts_imported' => 0,
+            'parts_updated' => 0,
+            'labors_imported' => 0,
+            'labors_updated' => 0,
+            'notes_imported' => 0,
+            'notes_updated' => 0,
+            'rows_skipped' => 0,
         ];
         $ruleTied = [];
 
         try {
-            DB::transaction(function () use ($yii, $domain, $dryRun, &$stats, &$ruleTied): void {
-                $ruleTied = $this->syncRolesAndPermissions($yii, $stats);
-                $this->importUsers($yii, $domain, $stats);
+            DB::transaction(function () use ($yii, $domain, $dryRun, $usersOnly, $shopOnly, $map, &$stats, &$ruleTied): void {
+                if (! $shopOnly) {
+                    $ruleTied = $this->syncRolesAndPermissions($yii, $stats);
+                    $this->importUsers($yii, $domain, $map, $stats);
+                }
+
+                if (! $usersOnly) {
+                    $this->importQuantityTypes($yii, $map, $stats);
+                    $this->importCustomers($yii, $map, $stats);
+                    $this->importAutomobiles($yii, $map, $stats);
+                    $this->importOwnership($yii, $map, $stats);
+                    $this->importOrders($yii, $map, $stats);
+                    $this->importParts($yii, $map, $stats);
+                    $this->importLabors($yii, $map, $stats);
+                    $this->importNotes($yii, $map, $stats);
+                }
 
                 if ($dryRun) {
-                    throw new DryRunRollback();
+                    throw new DryRunRollback;
                 }
             });
         } catch (DryRunRollback) {
@@ -80,13 +130,39 @@ class ImportYiiUsers extends Command
         $registrar->forgetCachedPermissions();
 
         $this->newLine();
-        $this->line(sprintf(
-            'Roles synced: %d | Permissions synced: %d | Users imported: %d | Users updated: %d',
-            $stats['roles_synced'],
-            $stats['permissions_synced'],
-            $stats['users_imported'],
-            $stats['users_updated']
-        ));
+        if (! $shopOnly) {
+            $this->line(sprintf(
+                'Roles synced: %d | Permissions synced: %d | Users imported: %d | Users updated: %d',
+                $stats['roles_synced'],
+                $stats['permissions_synced'],
+                $stats['users_imported'],
+                $stats['users_updated']
+            ));
+        }
+        if (! $usersOnly) {
+            $this->line(sprintf(
+                'QuantityTypes: +%d/~%d | Customers: +%d/~%d | Automobiles: +%d/~%d | Ownership pairs: %d',
+                $stats['quantity_types_imported'],
+                $stats['quantity_types_updated'],
+                $stats['customers_imported'],
+                $stats['customers_updated'],
+                $stats['automobiles_imported'],
+                $stats['automobiles_updated'],
+                $stats['ownership_pairs'],
+            ));
+            $this->line(sprintf(
+                'Orders: +%d/~%d | Parts: +%d/~%d | Labors: +%d/~%d | Notes: +%d/~%d | Skipped: %d',
+                $stats['orders_imported'],
+                $stats['orders_updated'],
+                $stats['parts_imported'],
+                $stats['parts_updated'],
+                $stats['labors_imported'],
+                $stats['labors_updated'],
+                $stats['notes_imported'],
+                $stats['notes_updated'],
+                $stats['rows_skipped'],
+            ));
+        }
 
         if ($ruleTied !== []) {
             $this->warn('Yii permissions tied to rule classes — imported but ownership checks not yet enforced:');
@@ -207,7 +283,7 @@ class ImportYiiUsers extends Command
     /**
      * @param  array<string, int>  $stats
      */
-    private function importUsers(Connection $yii, string $domain, array &$stats): void
+    private function importUsers(Connection $yii, string $domain, YiiImportMap $map, array &$stats): void
     {
         $yiiUsers = $yii->table('user')->get();
 
@@ -218,6 +294,8 @@ class ImportYiiUsers extends Command
 
         foreach ($yiiUsers as $yiiUser) {
             $userId = $this->upsertUser($yiiUser, $domain, $stats);
+
+            $map->record(YiiImportMap::ENTITY_USER, (int) $yiiUser->id, $userId);
 
             $roles = $assignmentsByUser
                 ->get($yiiUser->id, collect())
@@ -275,8 +353,315 @@ class ImportYiiUsers extends Command
 
         return (int) $userId;
     }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importQuantityTypes(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('quantity_type')->get();
+
+        foreach ($rows as $row) {
+            $existingId = $map->lookup(YiiImportMap::ENTITY_QUANTITY_TYPE, (int) $row->id);
+            $payload = [
+                'description' => $row->description,
+                'updated_at' => now(),
+            ];
+
+            if ($existingId !== null) {
+                DB::table('quantity_types')->where('id', $existingId)->update($payload);
+                $stats['quantity_types_updated']++;
+
+                continue;
+            }
+
+            // Reuse a seeded row if its description matches; otherwise create.
+            $matched = DB::table('quantity_types')->where('description', $row->description)->first();
+            $id = $matched
+                ? (int) $matched->id
+                : (int) DB::table('quantity_types')->insertGetId($payload + ['created_at' => now()]);
+
+            $map->record(YiiImportMap::ENTITY_QUANTITY_TYPE, (int) $row->id, $id);
+            $matched ? $stats['quantity_types_updated']++ : $stats['quantity_types_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importCustomers(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('customer')->get();
+
+        foreach ($rows as $row) {
+            $payload = [
+                'first_name' => $row->first_name,
+                'last_name' => $row->last_name,
+                'street_address' => $row->street_address ?? null,
+                'city' => $row->city ?? null,
+                'state' => $row->state ?? null,
+                'zip' => $row->zip ?? null,
+                'phone_number_1' => $row->phone_number_1 ?? null,
+                'phone_number_2' => $row->phone_number_2 ?? null,
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_CUSTOMER, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('customers')->where('id', $existingId)->update($payload);
+                $stats['customers_updated']++;
+
+                continue;
+            }
+
+            $id = (int) DB::table('customers')->insertGetId($payload + ['created_at' => now()]);
+            $map->record(YiiImportMap::ENTITY_CUSTOMER, (int) $row->id, $id);
+            $stats['customers_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importAutomobiles(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('automobile')->get();
+
+        foreach ($rows as $row) {
+            $payload = [
+                'vin' => $row->vin,
+                'make' => $row->make,
+                'model' => $row->model,
+                'year' => (int) $row->year,
+                'motor_number' => isset($row->motor_number) ? (string) $row->motor_number : null,
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_AUTOMOBILE, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('automobiles')->where('id', $existingId)->update($payload);
+                $stats['automobiles_updated']++;
+
+                continue;
+            }
+
+            $matched = DB::table('automobiles')->where('vin', $row->vin)->first();
+            $id = $matched
+                ? (int) $matched->id
+                : (int) DB::table('automobiles')->insertGetId($payload + ['created_at' => now()]);
+
+            $map->record(YiiImportMap::ENTITY_AUTOMOBILE, (int) $row->id, $id);
+            $matched ? $stats['automobiles_updated']++ : $stats['automobiles_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importOwnership(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('owns')->get();
+
+        DB::table('customer_automobile')->delete();
+
+        foreach ($rows as $row) {
+            $customerId = $map->lookup(YiiImportMap::ENTITY_CUSTOMER, (int) $row->customer_id);
+            $automobileId = $map->lookup(YiiImportMap::ENTITY_AUTOMOBILE, (int) $row->automobile_id);
+
+            if ($customerId === null || $automobileId === null) {
+                $this->warn(sprintf(
+                    'owns: skipping (customer_id=%d, automobile_id=%d) — parent not imported.',
+                    $row->customer_id,
+                    $row->automobile_id,
+                ));
+                $stats['rows_skipped']++;
+
+                continue;
+            }
+
+            DB::table('customer_automobile')->insertOrIgnore([
+                'customer_id' => $customerId,
+                'automobile_id' => $automobileId,
+            ]);
+            $stats['ownership_pairs']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importOrders(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('order')->get();
+
+        foreach ($rows as $row) {
+            $customerId = $map->lookup(YiiImportMap::ENTITY_CUSTOMER, (int) $row->customer_id);
+            $automobileId = $map->lookup(YiiImportMap::ENTITY_AUTOMOBILE, (int) $row->automobile_id);
+
+            if ($customerId === null || $automobileId === null) {
+                $this->warn(sprintf('order #%d skipped — customer or automobile not imported.', $row->id));
+                $stats['rows_skipped']++;
+
+                continue;
+            }
+
+            $stage = OrderStage::tryFrom((int) $row->stage) ?? OrderStage::Created;
+
+            $payload = [
+                'customer_id' => $customerId,
+                'automobile_id' => $automobileId,
+                'odometer_reading' => (int) ($row->odometer_reading ?? 0),
+                'stage' => $stage->value,
+                'date' => $row->date ? Carbon::parse($row->date)->toDateString() : now()->toDateString(),
+                'tax_rate' => $row->tax !== null ? (float) $row->tax : 0,
+                'amount_paid' => $row->amount_paid !== null ? (float) $row->amount_paid : 0,
+                'paid_in_full' => (bool) ($row->paid_in_full ?? false),
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_ORDER, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('orders')->where('id', $existingId)->update($payload);
+                $stats['orders_updated']++;
+
+                continue;
+            }
+
+            $id = (int) DB::table('orders')->insertGetId($payload + ['created_at' => now()]);
+            $map->record(YiiImportMap::ENTITY_ORDER, (int) $row->id, $id);
+            $stats['orders_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importParts(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('part')->get();
+
+        foreach ($rows as $row) {
+            $orderId = $map->lookup(YiiImportMap::ENTITY_ORDER, (int) $row->order_id);
+            $quantityTypeId = $map->lookup(YiiImportMap::ENTITY_QUANTITY_TYPE, (int) $row->quantity_type_id);
+
+            if ($orderId === null || $quantityTypeId === null) {
+                $this->warn(sprintf('part #%d skipped — order or quantity_type not imported.', $row->id));
+                $stats['rows_skipped']++;
+
+                continue;
+            }
+
+            $payload = [
+                'order_id' => $orderId,
+                'quantity_type_id' => $quantityTypeId,
+                'price' => (float) $row->price,
+                'margin' => (float) $row->margin,
+                'quantity' => (float) $row->quantity,
+                'description' => $row->description,
+                'part_number' => $row->part_number,
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_PART, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('parts')->where('id', $existingId)->update($payload);
+                $stats['parts_updated']++;
+
+                continue;
+            }
+
+            $id = (int) DB::table('parts')->insertGetId($payload + ['created_at' => now()]);
+            $map->record(YiiImportMap::ENTITY_PART, (int) $row->id, $id);
+            $stats['parts_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importLabors(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('labor')->get();
+
+        foreach ($rows as $row) {
+            $orderId = $map->lookup(YiiImportMap::ENTITY_ORDER, (int) $row->order_id);
+
+            if ($orderId === null) {
+                $this->warn(sprintf('labor #%d skipped — order not imported.', $row->id));
+                $stats['rows_skipped']++;
+
+                continue;
+            }
+
+            $payload = [
+                'order_id' => $orderId,
+                'description' => $row->description,
+                'notes' => $row->notes ?? null,
+                'price' => (float) $row->price,
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_LABOR, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('labors')->where('id', $existingId)->update($payload);
+                $stats['labors_updated']++;
+
+                continue;
+            }
+
+            $id = (int) DB::table('labors')->insertGetId($payload + ['created_at' => now()]);
+            $map->record(YiiImportMap::ENTITY_LABOR, (int) $row->id, $id);
+            $stats['labors_imported']++;
+        }
+    }
+
+    /**
+     * @param  array<string, int>  $stats
+     */
+    private function importNotes(Connection $yii, YiiImportMap $map, array &$stats): void
+    {
+        $rows = $yii->table('note')->get();
+
+        foreach ($rows as $row) {
+            $orderId = $map->lookup(YiiImportMap::ENTITY_ORDER, (int) $row->order_id);
+
+            if ($orderId === null) {
+                $this->warn(sprintf('note #%d skipped — order not imported.', $row->id));
+                $stats['rows_skipped']++;
+
+                continue;
+            }
+
+            $createdBy = $row->created_by !== null
+                ? $map->lookup(YiiImportMap::ENTITY_USER, (int) $row->created_by)
+                : null;
+
+            $payload = [
+                'order_id' => $orderId,
+                'created_by' => $createdBy,
+                'text' => $row->text ?? null,
+                'updated_at' => now(),
+            ];
+
+            $existingId = $map->lookup(YiiImportMap::ENTITY_NOTE, (int) $row->id);
+
+            if ($existingId !== null) {
+                DB::table('notes')->where('id', $existingId)->update($payload);
+                $stats['notes_updated']++;
+
+                continue;
+            }
+
+            $id = (int) DB::table('notes')->insertGetId($payload + ['created_at' => now()]);
+            $map->record(YiiImportMap::ENTITY_NOTE, (int) $row->id, $id);
+            $stats['notes_imported']++;
+        }
+    }
 }
 
-final class DryRunRollback extends RuntimeException
-{
-}
+final class DryRunRollback extends RuntimeException {}
